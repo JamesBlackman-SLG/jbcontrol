@@ -5,11 +5,15 @@ import asyncio
 
 from bleak import BleakClient, BleakScanner
 
+from gvm_protocol import (
+    cmd_power, cmd_brightness, cmd_color_temp, cmd_hue, cmd_saturation,
+    cmd_mode, cmd_scene, parse_status, SCENES,
+)
+
 
 DEFAULT_ADDRESS = "94:C9:60:1E:BB:D7"
 
-# GVM LED uses Ai-Thinker BLE module with SPP-over-BLE
-GVM_SERVICE = "00010203-0405-0607-0809-0a0b0c0d1910"
+# GVM LED BLE characteristic
 GVM_CHAR = "00010203-0405-0607-0809-0a0b0c0d2b10"
 
 
@@ -35,6 +39,36 @@ async def find_device(address: str, timeout: float = 15.0):
     return result
 
 
+async def send_command(args, data: bytes, wait_response: bool = True):
+    """Find device, connect, send command, show response."""
+    device = await find_device(args.address, timeout=args.timeout)
+    if not device:
+        print("Device not found. Is it on and disconnected from your phone?")
+        return
+
+    print("Connecting...")
+    async with BleakClient(device, timeout=30.0) as client:
+        print(f"Connected (MTU={client.mtu_size})")
+
+        if wait_response:
+            def on_notify(_handle, resp):
+                status = parse_status(resp)
+                if status:
+                    print(f"  Status: {status}")
+                else:
+                    print(f"  Response: {resp.hex(' ')}")
+            await client.start_notify(GVM_CHAR, on_notify)
+
+        print(f"  Sending: {data.hex(' ')}")
+        await client.write_gatt_char(GVM_CHAR, data, response=False)
+
+        if wait_response:
+            await asyncio.sleep(1.5)
+            await client.stop_notify(GVM_CHAR)
+
+    print("Done.")
+
+
 async def cmd_scan(args):
     """Scan for BLE devices."""
     print(f"Scanning for {args.timeout}s...")
@@ -46,15 +80,13 @@ async def cmd_scan(args):
         name = device.name or "(unknown)"
         marker = " <-- TARGET" if device.address.upper() == args.address.upper() else ""
         print(f"  {device.address}  RSSI={rssi:>4}  {name}{marker}")
-        if adv.service_uuids:
-            print(f"    services: {', '.join(adv.service_uuids)}")
 
 
 async def cmd_discover(args):
     """Connect to device and dump GATT profile."""
     device = await find_device(args.address, timeout=args.timeout)
     if not device:
-        print("Device not found. Is it on and disconnected from your phone?")
+        print("Device not found.")
         return
 
     print("Connecting...")
@@ -71,59 +103,83 @@ async def cmd_discover(args):
                         print(f"    Value: {val.hex(' ')}")
                     except Exception as e:
                         print(f"    Read error: {e}")
-                for desc in char.descriptors:
-                    try:
-                        val = await client.read_gatt_descriptor(desc.handle)
-                        text = val.decode("utf-8", errors="replace").rstrip("\x00")
-                        print(f"    [Desc] {desc.uuid}: {text}")
-                    except Exception as e:
-                        print(f"    [Desc] {desc.uuid}: {e}")
 
 
-async def cmd_connect(args):
-    """Connect and send raw hex commands."""
+async def cmd_on(args):
+    """Turn light on."""
+    await send_command(args, cmd_power(True))
+
+
+async def cmd_off(args):
+    """Turn light off (soft off, power stays on)."""
+    await send_command(args, cmd_power(False))
+
+
+async def cmd_bright(args):
+    """Set brightness."""
+    await send_command(args, cmd_brightness(args.value))
+
+
+async def cmd_temp(args):
+    """Set color temperature."""
+    await send_command(args, cmd_color_temp(args.value))
+
+
+async def cmd_set_hue(args):
+    """Set hue."""
+    await send_command(args, cmd_hue(args.value))
+
+
+async def cmd_set_sat(args):
+    """Set saturation."""
+    await send_command(args, cmd_saturation(args.value))
+
+
+async def cmd_set_scene(args):
+    """Set scene effect."""
+    await send_command(args, cmd_scene(args.name))
+
+
+async def cmd_interactive(args):
+    """Interactive raw hex mode."""
     device = await find_device(args.address, timeout=args.timeout)
     if not device:
         print("Device not found.")
         return
 
-    def on_notify(_handle, data):
-        print(f"  << {data.hex(' ')}")
-
     print("Connecting...")
     async with BleakClient(device, timeout=30.0) as client:
         print(f"Connected! MTU={client.mtu_size}")
 
-        await client.start_notify(GVM_CHAR, on_notify)
+        def on_notify(_handle, data):
+            status = parse_status(data)
+            if status:
+                print(f"\n  << Status: {status}")
+            else:
+                print(f"\n  << {data.hex(' ')}")
 
-        if args.send:
-            data = bytes.fromhex(args.send.replace(" ", ""))
-            print(f"  >> {data.hex(' ')}")
-            await client.write_gatt_char(GVM_CHAR, data, response=False)
-            await asyncio.sleep(2)
-        else:
-            print("Interactive mode. Type hex bytes to send, 'q' to quit.")
-            print(f"Target char: {GVM_CHAR}")
-            try:
-                while client.is_connected:
-                    line = await asyncio.get_event_loop().run_in_executor(
-                        None, input, ">> "
-                    )
-                    line = line.strip()
-                    if line.lower() in ("q", "quit", "exit"):
-                        break
-                    if not line:
-                        continue
-                    try:
-                        data = bytes.fromhex(line.replace(" ", ""))
-                        await client.write_gatt_char(GVM_CHAR, data, response=False)
-                    except ValueError:
-                        print("  Invalid hex. Example: a1 01 ff")
-            except (KeyboardInterrupt, EOFError):
-                pass
+        await client.start_notify(GVM_CHAR, on_notify)
+        print("Interactive mode. Type hex bytes to send, 'q' to quit.")
+        try:
+            while client.is_connected:
+                line = await asyncio.get_event_loop().run_in_executor(
+                    None, input, ">> "
+                )
+                line = line.strip()
+                if line.lower() in ("q", "quit", "exit"):
+                    break
+                if not line:
+                    continue
+                try:
+                    data = bytes.fromhex(line.replace(" ", ""))
+                    await client.write_gatt_char(GVM_CHAR, data, response=False)
+                except ValueError:
+                    print("  Invalid hex. Example: 4c 54 09 ...")
+        except (KeyboardInterrupt, EOFError):
+            pass
 
         await client.stop_notify(GVM_CHAR)
-        print("Disconnected.")
+    print("Disconnected.")
 
 
 def main():
@@ -134,25 +190,51 @@ def main():
     )
     parser.add_argument(
         "-t", "--timeout", type=float, default=30.0,
-        help="Connection/scan timeout in seconds",
+        help="Scan timeout in seconds",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
+
     sub.add_parser("scan", help="Scan for BLE devices")
     sub.add_parser("discover", help="Connect and dump GATT services")
-    connect_parser = sub.add_parser("connect", help="Connect and send commands")
-    connect_parser.add_argument(
-        "-s", "--send", help="Send hex bytes and exit (e.g. 'a1 01 ff')",
+    sub.add_parser("on", help="Turn light on")
+    sub.add_parser("off", help="Turn light off")
+
+    p = sub.add_parser("brightness", help="Set brightness (0-100)")
+    p.add_argument("value", type=int, help="Brightness percentage (0-100)")
+
+    p = sub.add_parser("temp", help="Set color temperature")
+    p.add_argument("value", type=int, help="Color temp in Kelvin (3200-5600)")
+
+    p = sub.add_parser("hue", help="Set hue (0-360)")
+    p.add_argument("value", type=int, help="Hue in degrees (0-360)")
+
+    p = sub.add_parser("saturation", help="Set saturation (0-100)")
+    p.add_argument("value", type=int, help="Saturation percentage (0-100)")
+
+    p = sub.add_parser("scene", help="Set scene effect")
+    p.add_argument(
+        "name", choices=list(SCENES.keys()),
+        help="Scene name",
     )
+
+    sub.add_parser("interactive", help="Interactive raw hex mode")
 
     args = parser.parse_args()
 
-    commands = {
+    handlers = {
         "scan": cmd_scan,
         "discover": cmd_discover,
-        "connect": cmd_connect,
+        "on": cmd_on,
+        "off": cmd_off,
+        "brightness": cmd_bright,
+        "temp": cmd_temp,
+        "hue": cmd_set_hue,
+        "saturation": cmd_set_sat,
+        "scene": cmd_set_scene,
+        "interactive": cmd_interactive,
     }
-    asyncio.run(commands[args.command](args))
+    asyncio.run(handlers[args.command](args))
 
 
 if __name__ == "__main__":
