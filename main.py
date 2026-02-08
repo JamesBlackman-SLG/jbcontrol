@@ -2,11 +2,12 @@
 
 import argparse
 import asyncio
+import shlex
 
 from bleak import BleakClient, BleakScanner
 
 from gvm_protocol import (
-    cmd_power, cmd_brightness, cmd_color_temp, cmd_hue, cmd_saturation,
+    cmd_power, cmd_brightness, cmd_hue, cmd_saturation,
     cmd_mode, cmd_scene, parse_response, SCENES,
 )
 
@@ -79,6 +80,149 @@ async def send_command(args, data: bytes, wait_response: bool = True):
     print("Done.")
 
 
+# --- Persistent session ---
+
+SHELL_HELP = """Commands:
+  on                  Turn light on
+  off                 Turn light off
+  brightness <0-100>  Set brightness
+  hue <0-360>         Set hue
+  saturation <0-100>  Set saturation
+  scene <name>        Set scene ({scenes})
+  status              Request device status
+  help                Show this help
+  quit                Disconnect and exit
+""".format(scenes=", ".join(SCENES.keys()))
+
+
+async def shell_send(client, data: bytes):
+    """Send command over persistent connection."""
+    await client.write_gatt_char(GVM_CHAR, data, response=False)
+
+
+async def cmd_shell(args):
+    """Persistent connection with interactive command shell."""
+    device = await find_device(args.address, timeout=args.timeout)
+    if not device:
+        print("Device not found. Is it on and disconnected from your phone?")
+        return
+
+    print("Connecting...")
+    connected = asyncio.Event()
+    connected.set()
+
+    def on_disconnect(_client):
+        connected.clear()
+        print("\n  [connection lost]")
+
+    client = BleakClient(
+        device, timeout=30.0, disconnected_callback=on_disconnect,
+    )
+
+    try:
+        await client.connect()
+    except Exception as e:
+        print(f"Connection failed: {e}")
+        return
+
+    print(f"Connected (MTU={client.mtu_size})")
+
+    def on_notify(_handle, data):
+        parsed = parse_response(data)
+        if parsed:
+            ptype = parsed.get("type", "")
+            if ptype == "ack":
+                pass  # quiet acks in shell mode
+            elif ptype == "state":
+                power = "on" if parsed["brightness"] > 0 or parsed.get("power") else "off"
+                print(f"  brightness={parsed['brightness']}% power={power}")
+            else:
+                print(f"  {parsed}")
+
+    try:
+        await client.start_notify(GVM_CHAR, on_notify)
+    except Exception:
+        pass
+
+    print(SHELL_HELP)
+
+    loop = asyncio.get_event_loop()
+    try:
+        while connected.is_set():
+            try:
+                line = await loop.run_in_executor(None, input, "gvm> ")
+            except EOFError:
+                break
+
+            line = line.strip()
+            if not line:
+                continue
+
+            parts = line.split()
+            cmd = parts[0].lower()
+
+            if cmd in ("q", "quit", "exit"):
+                break
+            elif cmd == "help":
+                print(SHELL_HELP)
+            elif cmd == "on":
+                await shell_send(client, cmd_power(True))
+            elif cmd == "off":
+                await shell_send(client, cmd_power(False))
+            elif cmd == "brightness" and len(parts) == 2:
+                try:
+                    val = int(parts[1])
+                    await shell_send(client, cmd_brightness(val))
+                except ValueError:
+                    print("  Usage: brightness <0-100>")
+            elif cmd == "hue" and len(parts) == 2:
+                try:
+                    val = int(parts[1])
+                    await shell_send(client, cmd_hue(val))
+                except ValueError:
+                    print("  Usage: hue <0-360>")
+            elif cmd == "saturation" and len(parts) == 2:
+                try:
+                    val = int(parts[1])
+                    await shell_send(client, cmd_saturation(val))
+                except ValueError:
+                    print("  Usage: saturation <0-100>")
+            elif cmd == "scene" and len(parts) == 2:
+                name = parts[1].lower()
+                if name in SCENES:
+                    await shell_send(client, cmd_scene(name))
+                else:
+                    print(f"  Unknown scene. Options: {', '.join(SCENES.keys())}")
+            elif cmd == "status":
+                from gvm_protocol import crc16_xmodem, HEADER, TRAILER
+                payload = HEADER + bytes([0x00, 0x10, 0x53, 0x00, 0x00, 0x01, 0x00])
+                crc = crc16_xmodem(payload)
+                data = payload + bytes([(crc >> 8) & 0xFF, crc & 0xFF]) + TRAILER
+                await shell_send(client, data)
+            else:
+                print(f"  Unknown command: {cmd}")
+                print("  Type 'help' for available commands")
+
+            # Brief pause for response
+            await asyncio.sleep(0.3)
+
+    except KeyboardInterrupt:
+        print()
+
+    print("Disconnecting...")
+    try:
+        await client.stop_notify(GVM_CHAR)
+    except Exception:
+        pass
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    print("Bye.")
+
+
+# --- One-shot commands ---
+
 async def cmd_scan(args):
     """Scan for BLE devices."""
     print(f"Scanning for {args.timeout}s...")
@@ -100,7 +244,9 @@ async def cmd_discover(args):
         return
 
     print("Connecting...")
-    async with BleakClient(device, timeout=30.0) as client:
+    client = BleakClient(device, timeout=30.0)
+    try:
+        await client.connect()
         print(f"Connected! MTU={client.mtu_size}")
         for service in client.services:
             print(f"\n[Service] {service.uuid} - {service.description or ''}")
@@ -113,6 +259,11 @@ async def cmd_discover(args):
                         print(f"    Value: {val.hex(' ')}")
                     except Exception as e:
                         print(f"    Read error: {e}")
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
 
 async def cmd_on(args):
@@ -130,11 +281,6 @@ async def cmd_bright(args):
     await send_command(args, cmd_brightness(args.value))
 
 
-async def cmd_temp(args):
-    """Set color temperature."""
-    await send_command(args, cmd_color_temp(args.value))
-
-
 async def cmd_set_hue(args):
     """Set hue."""
     await send_command(args, cmd_hue(args.value))
@@ -148,48 +294,6 @@ async def cmd_set_sat(args):
 async def cmd_set_scene(args):
     """Set scene effect."""
     await send_command(args, cmd_scene(args.name))
-
-
-async def cmd_interactive(args):
-    """Interactive raw hex mode."""
-    device = await find_device(args.address, timeout=args.timeout)
-    if not device:
-        print("Device not found.")
-        return
-
-    print("Connecting...")
-    async with BleakClient(device, timeout=30.0) as client:
-        print(f"Connected! MTU={client.mtu_size}")
-
-        def on_notify(_handle, data):
-            parsed = parse_response(data)
-            if parsed:
-                print(f"\n  << {parsed}")
-            else:
-                print(f"\n  << {data.hex(' ')}")
-
-        await client.start_notify(GVM_CHAR, on_notify)
-        print("Interactive mode. Type hex bytes to send, 'q' to quit.")
-        try:
-            while client.is_connected:
-                line = await asyncio.get_event_loop().run_in_executor(
-                    None, input, ">> "
-                )
-                line = line.strip()
-                if line.lower() in ("q", "quit", "exit"):
-                    break
-                if not line:
-                    continue
-                try:
-                    data = bytes.fromhex(line.replace(" ", ""))
-                    await client.write_gatt_char(GVM_CHAR, data, response=False)
-                except ValueError:
-                    print("  Invalid hex. Example: 4c 54 09 ...")
-        except (KeyboardInterrupt, EOFError):
-            pass
-
-        await client.stop_notify(GVM_CHAR)
-    print("Disconnected.")
 
 
 def main():
@@ -213,9 +317,6 @@ def main():
     p = sub.add_parser("brightness", help="Set brightness (0-100)")
     p.add_argument("value", type=int, help="Brightness percentage (0-100)")
 
-    p = sub.add_parser("temp", help="Set color temperature")
-    p.add_argument("value", type=int, help="Color temp in Kelvin (3200-5600)")
-
     p = sub.add_parser("hue", help="Set hue (0-360)")
     p.add_argument("value", type=int, help="Hue in degrees (0-360)")
 
@@ -228,7 +329,7 @@ def main():
         help="Scene name",
     )
 
-    sub.add_parser("interactive", help="Interactive raw hex mode")
+    sub.add_parser("shell", help="Persistent connection with command shell")
 
     args = parser.parse_args()
 
@@ -238,11 +339,10 @@ def main():
         "on": cmd_on,
         "off": cmd_off,
         "brightness": cmd_bright,
-        "temp": cmd_temp,
         "hue": cmd_set_hue,
         "saturation": cmd_set_sat,
         "scene": cmd_set_scene,
-        "interactive": cmd_interactive,
+        "shell": cmd_shell,
     }
     asyncio.run(handlers[args.command](args))
 
