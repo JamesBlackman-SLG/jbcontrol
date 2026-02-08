@@ -7,7 +7,7 @@ from bleak import BleakClient, BleakScanner
 
 from gvm_protocol import (
     cmd_power, cmd_brightness, cmd_color_temp, cmd_hue, cmd_saturation,
-    cmd_mode, cmd_scene, parse_status, SCENES,
+    cmd_mode, cmd_scene, parse_response, SCENES,
 )
 
 
@@ -47,16 +47,18 @@ async def send_command(args, data: bytes, wait_response: bool = True):
         return
 
     print("Connecting...")
-    async with BleakClient(device, timeout=30.0) as client:
+    client = BleakClient(device, timeout=30.0)
+    try:
+        await client.connect()
         print(f"Connected (MTU={client.mtu_size})")
 
         if wait_response:
             def on_notify(_handle, resp):
-                status = parse_status(resp)
-                if status:
-                    print(f"  Status: {status}")
+                parsed = parse_response(resp)
+                if parsed:
+                    print(f"  Response: {parsed}")
                 else:
-                    print(f"  Response: {resp.hex(' ')}")
+                    print(f"  Raw: {resp.hex(' ')}")
             await client.start_notify(GVM_CHAR, on_notify)
 
         print(f"  Sending: {data.hex(' ')}")
@@ -64,7 +66,15 @@ async def send_command(args, data: bytes, wait_response: bool = True):
 
         if wait_response:
             await asyncio.sleep(1.5)
-            await client.stop_notify(GVM_CHAR)
+            try:
+                await client.stop_notify(GVM_CHAR)
+            except Exception:
+                pass
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass  # device often drops connection first
 
     print("Done.")
 
@@ -152,9 +162,9 @@ async def cmd_interactive(args):
         print(f"Connected! MTU={client.mtu_size}")
 
         def on_notify(_handle, data):
-            status = parse_status(data)
-            if status:
-                print(f"\n  << Status: {status}")
+            parsed = parse_response(data)
+            if parsed:
+                print(f"\n  << {parsed}")
             else:
                 print(f"\n  << {data.hex(' ')}")
 

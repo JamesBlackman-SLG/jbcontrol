@@ -16,7 +16,7 @@ TRAILER = bytes([0xFF])
 
 # Default device
 DEFAULT_DEVICE_ID = 0x00
-DEFAULT_DEVICE_TYPE = 0x30  # Standard panel (0x48 for RGB LED type)
+DEFAULT_DEVICE_TYPE = 0x10  # BT_LED panel (0x30 for 800D, 0x48 for RGB)
 
 
 # CRC-16/XMODEM
@@ -63,8 +63,7 @@ def build_command(
     )
 
     crc = crc16_xmodem(payload)
-    # Swap bytes (little-endian as per the Java CrcTableInvert)
-    crc_bytes = bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+    crc_bytes = bytes([(crc >> 8) & 0xFF, crc & 0xFF])  # big-endian
 
     return payload + crc_bytes + TRAILER
 
@@ -123,20 +122,47 @@ def cmd_scene(name: str, **kw) -> bytes:
     return build_command(0x07, SCENES[name], **kw)
 
 
-def parse_status(data: bytes) -> dict | None:
-    """Parse a status notification from the device.
+def parse_response(data: bytes) -> dict | None:
+    """Parse a response/notification from the device.
 
-    Returns dict with power, brightness, color_temp, hue, saturation
-    or None if not a status frame.
+    Response formats observed:
+      Ack:    4c54 08 00 10 02 00 CMD PARAM CRC16     (cmd ack, len=11)
+      State:  4c54 09 00 10 03 01 00 BRIGHT HUE CRC16 (state update, len=12)
+      Status: 4c54 0a 00 10 53 00 00 02 ... CRC16     (full status, len=13)
+
+    Returns dict or None if unrecognized.
     """
-    if len(data) < 12 or data[2] != 0x0E:
+    if len(data) < 10:
         return None
 
-    return {
-        "power": bool(data[6]),
-        "rgb_mode": data[7],
-        "brightness": data[8],
-        "color_temp_k": data[9] * 100,
-        "hue": data[10] * 5,
-        "saturation": data[11],
-    }
+    # Check header
+    if data[0] != 0x4C or data[1] != 0x54:
+        return None
+
+    msg_type = data[5]
+
+    # Command acknowledgment (type 0x02)
+    if msg_type == 0x02 and len(data) >= 11:
+        return {
+            "type": "ack",
+            "cmd": data[7],
+            "param": data[8],
+        }
+
+    # State update (type 0x03)
+    if msg_type == 0x03 and len(data) >= 12:
+        return {
+            "type": "state",
+            "power": bool(data[6]),
+            "brightness": data[8],
+            "secondary": data[9],  # hue/color_temp depending on mode
+        }
+
+    # Status query response (type 0x53)
+    if msg_type == 0x53 and len(data) >= 13:
+        return {
+            "type": "status",
+            "raw": data.hex(' '),
+        }
+
+    return {"type": "unknown", "raw": data.hex(' ')}
