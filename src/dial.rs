@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use evdev::{Device, InputEventKind, Key};
-use log::{info, warn, error};
+use log::{info, warn, error, debug};
 
 use crate::ble::DeviceState;
 use crate::protocol;
@@ -18,13 +18,17 @@ const DIAL_VENDOR: u16 = 0x0483;
 const DIAL_PRODUCT: u16 = 0x5756;
 
 /// Brightness change per dial detent (percentage points).
-const BRIGHTNESS_STEP: i16 = 5;
+const BRIGHTNESS_STEP: i16 = 10;
 
 /// Find the Cooidea multimedia dial by vendor/product ID.
 fn find_dial() -> Option<Device> {
     let devices = evdev::enumerate().collect::<Vec<_>>();
-    for (_path, device) in devices {
+    info!("Enumerating {} evdev devices looking for dial {:04x}:{:04x}",
+        devices.len(), DIAL_VENDOR, DIAL_PRODUCT);
+    for (path, device) in devices {
         let id = device.input_id();
+        debug!("  evdev {:?}: {} vendor={:04x} product={:04x}",
+            path, device.name().unwrap_or("?"), id.vendor(), id.product());
         if id.vendor() == DIAL_VENDOR && id.product() == DIAL_PRODUCT {
             return Some(device);
         }
