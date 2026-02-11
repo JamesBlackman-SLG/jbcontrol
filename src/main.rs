@@ -1,4 +1,5 @@
 mod ble;
+mod dial;
 mod protocol;
 mod ui;
 
@@ -16,6 +17,13 @@ fn main() {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(ble::ble_manager(ble_state, cmd_rx));
+    });
+
+    // Spawn dial input handler in a background thread
+    let dial_state = Arc::clone(&state);
+    let dial_tx = cmd_tx.clone();
+    std::thread::spawn(move || {
+        dial::dial_loop(dial_state, dial_tx);
     });
 
     // Run the GUI on the main thread (blocks until window closed)
